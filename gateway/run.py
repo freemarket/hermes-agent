@@ -41,6 +41,48 @@ from agent.account_usage import fetch_account_usage, render_account_usage_lines
 _AGENT_CACHE_MAX_SIZE = 128
 _AGENT_CACHE_IDLE_TTL_SECS = 3600.0  # evict agents idle for >1h
 
+_SYNTHETIC_USER_PREFIXES_STRIP = (
+    "[System note: Your previous turn was interrupted before you could ",
+    "[System note: Your previous turn in this session was interrupted by ",
+)
+_SYNTHETIC_USER_PREFIXES_DROP = (
+    "[Your active task list was preserved across context compression]",
+)
+
+
+def _filter_persistable_agent_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Remove gateway-internal user-role control notes before transcript writes.
+
+    Some recovery/compression notes are intentionally shown to the model as
+    user-role content for provider compatibility. They are not user input and
+    must not be persisted as transcript facts. For restart/tool-tail notes, the
+    actual user message follows the note after a blank line, so strip only the
+    synthetic prefix and keep the user's text. Pure todo snapshots are dropped.
+    """
+    filtered: List[Dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") != "user":
+            filtered.append(msg)
+            continue
+
+        content = msg.get("content")
+        if not isinstance(content, str):
+            filtered.append(msg)
+            continue
+
+        if content.startswith(_SYNTHETIC_USER_PREFIXES_DROP):
+            continue
+
+        if content.startswith(_SYNTHETIC_USER_PREFIXES_STRIP):
+            _, sep, suffix = content.partition("\n\n")
+            if not sep or not suffix:
+                continue
+            filtered.append({**msg, "content": suffix})
+            continue
+
+        filtered.append(msg)
+    return filtered
+
 # ---------------------------------------------------------------------------
 # SSL certificate auto-detection for NixOS and other non-standard systems.
 # Must run BEFORE any HTTP library (discord, aiohttp, etc.) is imported.
@@ -4490,7 +4532,8 @@ class GatewayRunner:
                                         self.session_store._save()
 
                                     self.session_store.rewrite_transcript(
-                                        session_entry.session_id, _compressed
+                                        session_entry.session_id,
+                                        _filter_persistable_agent_messages(_compressed),
                                     )
                                     # Reset stored token count — transcript was rewritten
                                     session_entry.last_prompt_tokens = 0
@@ -4857,6 +4900,7 @@ class GatewayRunner:
                     # to prevent the duplicate-write bug (#860).  We still write
                     # to JSONL for backward compatibility and as a backup.
                     agent_persisted = self._session_db is not None
+                    new_messages = _filter_persistable_agent_messages(new_messages)
                     for msg in new_messages:
                         # Skip system messages (they're rebuilt each run)
                         if msg.get("role") == "system":
